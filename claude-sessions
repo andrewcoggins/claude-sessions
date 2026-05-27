@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Claude session picker TUI."""
+
+import curses
+import json
+import os
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+TITLE = "Claude Session Picker"
+HELP = "  ↑↓/jk:navigate   Enter:open   d:delete   q:quit"
+
+CP_HEADER = 1
+CP_SEL    = 2
+CP_DIM    = 3
+CP_WARN   = 4
+CP_META   = 5
+
+
+def _get_text(content):
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                return part.get("text", "")
+    elif isinstance(content, str):
+        return content
+    return ""
+
+
+def get_session_info(path):
+    title = None
+    cwd = None
+    mtime = 0
+    try:
+        mtime = path.stat().st_mtime
+        with open(path, errors="replace") as f:
+            for raw in f:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if cwd is None and entry.get("cwd"):
+                    cwd = entry["cwd"]
+                if title is None and entry.get("type") == "user" and not entry.get("isMeta"):
+                    text = _get_text(entry.get("message", {}).get("content", "")).strip()
+                    if text and not text.startswith("<"):
+                        title = text
+                if title and cwd:
+                    break
+    except OSError:
+        pass
+    return {
+        "id":    path.stem,
+        "path":  path,
+        "title": title or "(no prompts)",
+        "cwd":   cwd or str(Path.home()),
+        "mtime": mtime,
+    }
+
+
+def find_sessions():
+    projects_dir = Path.home() / ".claude" / "projects"
+    if not projects_dir.exists():
+        return []
+    sessions = []
+    for proj in projects_dir.iterdir():
+        if proj.is_dir() and proj.name != "memory":
+            for f in proj.glob("*.jsonl"):
+                sessions.append(get_session_info(f))
+    sessions.sort(key=lambda s: s["mtime"], reverse=True)
+    return sessions
+
+
+def rel_time(mtime):
+    secs = (datetime.now() - datetime.fromtimestamp(mtime)).total_seconds()
+    if secs < 60:
+        return "now"
+    if secs < 3600:
+        return f"{int(secs/60)}m"
+    if secs < 86400:
+        return f"{int(secs/3600)}h"
+    days = int(secs / 86400)
+    if days < 30:
+        return f"{days}d"
+    return datetime.fromtimestamp(mtime).strftime("%b %d")
+
+
+def _add(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x < 0:
+        return
+    avail = w - x - 1
+    if avail <= 0:
+        return
+    try:
+        win.addstr(y, x, text[:avail], attr)
+    except curses.error:
+        pass
+
+
+def draw(stdscr, sessions, selected, scroll, confirm_del, status_msg):
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+
+    A_HDR  = curses.color_pair(CP_HEADER) | curses.A_BOLD
+    A_SEL  = curses.color_pair(CP_SEL)    | curses.A_BOLD
+    A_DIM  = curses.color_pair(CP_DIM)    | curses.A_DIM
+    A_WARN = curses.color_pair(CP_WARN)   | curses.A_BOLD
+    A_META = curses.color_pair(CP_META)
+
+    # Header
+    inner = f"  {TITLE}  "
+    fill = max(0, (w - len(inner)) // 2)
+    header = ("─" * fill + inner + "─" * fill)[:w - 1]
+    _add(stdscr, 0, 0, header.ljust(w - 1), A_HDR)
+
+    LIST_TOP = 1
+    LIST_BOT = h - 2
+    visible = max(0, LIST_BOT - LIST_TOP)
+    home = str(Path.home())
+
+    if not sessions:
+        msg = "No sessions found in ~/.claude/projects/"
+        _add(stdscr, LIST_TOP + visible // 2, max(0, (w - len(msg)) // 2), msg, A_DIM)
+    else:
+        count = f" {selected + 1}/{len(sessions)} "
+        _add(stdscr, 0, w - len(count) - 1, count, A_DIM)
+
+        for i in range(visible):
+            idx = scroll + i
+            if idx >= len(sessions):
+                break
+            s = sessions[idx]
+            y = LIST_TOP + i
+            is_sel = idx == selected
+
+            t    = rel_time(s["mtime"])
+            cwd  = s["cwd"].replace(home, "~")
+            meta = f"  {t}  {cwd}"
+            prefix    = "▶ " if is_sel else "  "
+            max_title = max(0, w - len(prefix) - len(meta) - 2)
+            title     = s["title"]
+            if len(title) > max_title:
+                title = title[:max_title - 1] + "…"
+
+            if is_sel:
+                full = (prefix + title.ljust(max_title) + meta)[:w - 1]
+                _add(stdscr, y, 0, full.ljust(w - 1), A_SEL)
+            else:
+                _add(stdscr, y, 0, prefix + title)
+                _add(stdscr, y, 2 + len(title), meta, A_META)
+
+    # Separator
+    _add(stdscr, h - 2, 0, "─" * (w - 1), A_HDR)
+
+    # Footer
+    if confirm_del and sessions:
+        t = sessions[selected]["title"]
+        if len(t) > 50:
+            t = t[:49] + "…"
+        footer = f' Delete "{t}"? [y/N] '
+        _add(stdscr, h - 1, 0, footer[:w - 1].ljust(w - 1), A_WARN)
+    elif status_msg:
+        _add(stdscr, h - 1, 0, f" {status_msg}"[:w - 1].ljust(w - 1), A_WARN)
+    else:
+        _add(stdscr, h - 1, 0, HELP[:w - 1].ljust(w - 1), A_DIM)
+
+    stdscr.refresh()
+
+
+def tui(stdscr, sessions):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    curses.init_pair(CP_HEADER, curses.COLOR_CYAN,  -1)
+    curses.init_pair(CP_SEL,    curses.COLOR_BLACK,  curses.COLOR_CYAN)
+    curses.init_pair(CP_DIM,    curses.COLOR_WHITE,  -1)
+    curses.init_pair(CP_WARN,   curses.COLOR_BLACK,  curses.COLOR_RED)
+    curses.init_pair(CP_META,   curses.COLOR_YELLOW, -1)
+
+    selected    = 0
+    scroll      = 0
+    confirm_del = False
+    status      = ""
+
+    while True:
+        h, w = stdscr.getmaxyx()
+        visible = max(1, h - 3)  # header + sep + footer rows
+
+        if sessions:
+            selected = max(0, min(selected, len(sessions) - 1))
+            if selected < scroll:
+                scroll = selected
+            elif selected >= scroll + visible:
+                scroll = selected - visible + 1
+        else:
+            selected = 0
+
+        draw(stdscr, sessions, selected, scroll, confirm_del, status)
+        key = stdscr.getch()
+        status = ""
+
+        if confirm_del:
+            if key in (ord("y"), ord("Y")):
+                try:
+                    sessions[selected]["path"].unlink()
+                    sessions.pop(selected)
+                    selected = min(selected, max(0, len(sessions) - 1))
+                except OSError as e:
+                    status = str(e)
+            confirm_del = False
+            continue
+
+        if key in (27, ord("q"), ord("Q")):
+            return None
+        elif key in (curses.KEY_UP, ord("k")):
+            selected = max(0, selected - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            if sessions:
+                selected = min(len(sessions) - 1, selected + 1)
+        elif key == curses.KEY_PPAGE:
+            selected = max(0, selected - visible)
+        elif key == curses.KEY_NPAGE:
+            if sessions:
+                selected = min(len(sessions) - 1, selected + visible)
+        elif key in (curses.KEY_ENTER, ord("\n"), ord("\r")):
+            if sessions:
+                return sessions[selected]
+        elif key in (ord("d"), ord("D")):
+            if sessions:
+                confirm_del = True
+        elif key == curses.KEY_RESIZE:
+            stdscr.clear()
+
+
+def main():
+    if not shutil.which("claude"):
+        sys.exit("Error: 'claude' not found in PATH.")
+
+    sessions = find_sessions()
+    chosen = curses.wrapper(tui, sessions)
+
+    if chosen is None:
+        return
+
+    cwd = chosen["cwd"]
+    try:
+        os.chdir(cwd)
+    except OSError:
+        os.chdir(str(Path.home()))
+
+    # exec replaces this process entirely — no TUI conflict possible
+    os.execvp("claude", ["claude", "--resume", chosen["id"]])
+
+
+if __name__ == "__main__":
+    main()
